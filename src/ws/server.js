@@ -1,61 +1,81 @@
-import {WebSocket, WebSocketServer} from "ws";
-import {wsArcjet} from "../../arcjet.js";
+import { WebSocket, WebSocketServer } from "ws";
+import { wsArcjet } from "../arcjet.js";
 
 function sendJson(socket, payload) {
-  if(socket.readyState !== WebSocket.OPEN) return;
-  socket.send(JSON.stringify(payload));
+	if (socket.readyState !== WebSocket.OPEN) return;
+	socket.send(JSON.stringify(payload));
 }
 
 function broadcast(wss, payload) {
-  const message = JSON.stringify(payload)
-  for (const client of wss.clients) {
-    if(client.readyState !== WebSocket.OPEN) continue;
-    client.send(message);
-  }
+	const message = JSON.stringify(payload);
+	for (const client of wss.clients) {
+		if (client.readyState !== WebSocket.OPEN) continue;
+		client.send(message);
+	}
 }
 
 export function attachWebsocketServer(server) {
-  const wss = new WebSocketServer({server, path: "/ws", maxPayload: 1024 * 1024});
-  
-  wss.on("connection", async (socket, req) => {
-    if (wsArcjet) {
-      try {
-        const decision = await wsArcjet.protect(req);
+	const wss = new WebSocketServer({ noServer: true, path: "/ws", maxPayload: 1024 * 1024 });
 
-        if (decision.isDenied()) {
-          const code = decision.reason.isRateLimit() ? 1013 : 1008;
-          const reason = decision.reason.isRateLimit() ? "Rate limit exceeded" : "Access denied";
-          socket.close(code, reason);
-          return;
-        }
-      } catch (e) {
-        console.error("WS Arcjet protect error", e);
-        socket.close(1011, "Server security error");
-        return;
-      }
-    }
-  });
+	server.on("upgrade", async (req, socket, head) => {
+		const { pathname } = new URL(req.url, `http://${req.headers.host}`);
 
-    socket.isAlive = true;
-    socket.on("pong", () => socket.isAlive =true);
+		//This manual check happens on a TCP level(raw node.js http server) way before the req ever hits the express server, so arcjet only works on "/ws" routes, before " path: '/ws' " in "new WebSocketServer" according to Claude - The upgrade event fires on the raw Node HTTP server before ws even sees the request. .
+		if (pathname !== "/ws") {
+			socket.destroy();
+			return;
+		}
 
-    sendJson(socket, { type: "welcome" });
+		if (wsArcjet) {
+			try {
+				const decision = await wsArcjet.protect(req);
 
-    socket.on("error", console.error);
-  });
+				if (decision.isDenied()) {
+					if (decision.reason.isRateLimit()) {
+						socket.write("HTTP/1.1 429 Too Many Requests\r\n\r\n");
+					} else {
+						socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+					}
+					socket.destroy();
+					return;
+				}
+			} catch (e) {
+				console.error("WS upgrade protection error", e);
+				socket.write("HTTP/1.1 500 Internal Server Error\r\n\r\n");
+				socket.destroy();
+				return;
+			}
+		}
 
-  const interval = setInterval( () => {
-    wss.clients.forEach((client) => {
-      if(client.isAlive === false) return client.terminate();
-      client.isAlive = false;
-      client.ping();
-    });
-  }, 30000);
+		wss.handleUpgrade(req, socket, head, (ws) => {
+			wss.emit("connection", ws, req);
+		});
+	});
 
-  wss.on("close", () => clearInterval(interval));
+	wss.on("connection", async (socket, _ /*req*/) => {
+		socket.isAlive = true;
+		socket.on("pong", () => (socket.isAlive = true));
 
-  function broadcastMatchCreated(match) {
-    broadcast(wss, { type: "match_created", data: match })
-  }
-  return { broadcastMatchCreated };
+		sendJson(socket, { type: "welcome" });
+
+		socket.on("error", (error) => {
+			console.error("WebSocket error:", error);
+			socket.terminate();
+		});
+	});
+
+	const interval = setInterval(() => {
+		wss.clients.forEach((client) => {
+			if (client.isAlive === false) return client.terminate();
+			client.isAlive = false;
+			client.ping();
+		});
+	}, 30000);
+
+	wss.on("close", () => clearInterval(interval));
+
+	function broadcastMatchCreated(match) {
+		broadcast(wss, { type: "match_created", data: match });
+	}
+	return { broadcastMatchCreated };
 }
